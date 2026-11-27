@@ -129,8 +129,8 @@ export default function Feed({
             </div>
             {memoryOnly && (
               <div className="offer__warn">
-                This browser can't save very large files directly — a big file may run
-                out of memory. For large files, receive on Chrome or Edge.
+                A very large file may run out of memory on this browser. For big files,
+                receive on a computer using Chrome or Edge.
               </div>
             )}
           </div>
