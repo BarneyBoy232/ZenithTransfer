@@ -356,7 +356,7 @@ body {
   font-size: 0.85rem;
   color: var(--muted);
   margin-bottom: 6px;
-  word-break: break-all;
+  word-break: break-word;
 }
 .progress__bar {
   height: 8px;
@@ -833,6 +833,73 @@ body {
 .item__action:hover {
   color: var(--accent);
   background: var(--field);
+}
+.item__meta--ok {
+  color: var(--accent);
+}
+
+/* Incoming large-file offer — needs the user to choose a save location */
+.offer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  background: var(--accent-soft);
+}
+.offer__icon {
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  background: var(--field);
+  color: var(--accent);
+}
+.offer__body {
+  flex: 1;
+  min-width: 0;
+}
+.offer__name {
+  font-size: 0.92rem;
+  word-break: break-word;
+}
+.offer__meta {
+  color: var(--muted);
+  font-size: 0.78rem;
+  margin-top: 2px;
+}
+.offer__actions {
+  flex-shrink: 0;
+  display: flex;
+  gap: 8px;
+}
+
+/* Cancel/stop control on an in-flight transfer row */
+.progress__row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.progress__row .progress__label {
+  margin-bottom: 0;
+}
+.progress__cancel {
+  flex-shrink: 0;
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+  padding: 0;
+}
+.progress__cancel:hover {
+  color: var(--bad);
 }
 
 /* ---- Settings drawer ---- */

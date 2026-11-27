@@ -20,6 +20,7 @@ export function useMesh({ onItem } = {}) {
   const [rules, setRules] = useState([]);
   const [statuses, setStatuses] = useState({});
   const [transfers, setTransfers] = useState({});
+  const [incoming, setIncoming] = useState([]); // large files offered to us
   const [pairingStatus, setPairingStatus] = useState(null); // null|'pairing'|'paired'|'failed'
   const [logs, setLogs] = useState([]);
   const [brokerReady, setBrokerReady] = useState(false);
@@ -35,6 +36,7 @@ export function useMesh({ onItem } = {}) {
     setRules(state.rules);
     setStatuses(state.statuses);
     setBrokerReady(!!state.brokerReady);
+    setIncoming(state.incoming || []);
   }, []);
 
   // Diagnostics log. Consecutive identical lines collapse into one with a count
@@ -57,7 +59,10 @@ export function useMesh({ onItem } = {}) {
         delete next[p.id];
         return next;
       }
-      return { ...prev, [p.id]: { name: p.name, progress: p.progress, dir: p.dir } };
+      return {
+        ...prev,
+        [p.id]: { name: p.name, progress: p.progress, dir: p.dir, large: p.large, waiting: p.waiting },
+      };
     });
   }, []);
 
@@ -71,6 +76,7 @@ export function useMesh({ onItem } = {}) {
       onProgress: reportProgress,
       onChange: refresh,
       onLog: addLog,
+      onIncoming: (list) => setIncoming(list),
       onPaired: () => {
         refresh();
         // Only the device that scanned the link shows a "linked" banner. The
@@ -115,6 +121,8 @@ export function useMesh({ onItem } = {}) {
 
   const sendText = useCallback((kind, content, targetId) => meshRef.current?.sendText(kind, content, targetId), []);
   const sendFile = useCallback((file, targetId) => meshRef.current?.sendFile(file, targetId), []);
+  const acceptIncoming = useCallback((transferId) => meshRef.current?.acceptIncoming(transferId), []);
+  const cancelTransfer = useCallback((transferId) => meshRef.current?.cancelTransfer(transferId), []);
   const revoke = useCallback((id) => meshRef.current?.revoke(id), []);
   const setRule = useCallback((rule) => meshRef.current?.setRule(rule), []);
   const introduce = useCallback((aId, bId) => meshRef.current?.introduce(aId, bId), []);
@@ -144,6 +152,7 @@ export function useMesh({ onItem } = {}) {
     rules,
     statuses,
     transfers,
+    incoming,
     connectedCount,
     pairingStatus,
     stopPairing,
@@ -151,6 +160,8 @@ export function useMesh({ onItem } = {}) {
     brokerReady,
     sendText,
     sendFile,
+    acceptIncoming,
+    cancelTransfer,
     revoke,
     setRule,
     introduce,

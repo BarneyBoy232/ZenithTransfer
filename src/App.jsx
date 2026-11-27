@@ -30,6 +30,7 @@ export default function App() {
     rules,
     statuses,
     transfers,
+    incoming,
     connectedCount,
     pairingStatus,
     stopPairing,
@@ -37,6 +38,8 @@ export default function App() {
     brokerReady,
     sendText,
     sendFile,
+    acceptIncoming,
+    cancelTransfer,
     revoke,
     setRule,
     introduce,
@@ -99,7 +102,13 @@ export default function App() {
           onSendText={sendText}
           onSendFile={sendFile}
         />
-        <Feed items={items} transfers={transfers} />
+        <Feed
+          items={items}
+          transfers={transfers}
+          incoming={incoming}
+          onAccept={acceptIncoming}
+          onCancel={cancelTransfer}
+        />
       </main>
 
       <footer className="app__footer">

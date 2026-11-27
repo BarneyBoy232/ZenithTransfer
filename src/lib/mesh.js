@@ -10,6 +10,7 @@ import {
   upsertRule,
   getPairingSecret,
 } from "./identity.js";
+import { canStreamToDisk, openSaveStream } from "./largefile.js";
 
 // The mesh keeps a live connection to every paired device that's currently
 // online, re-connecting automatically. It also relays items along the chains
@@ -34,6 +35,11 @@ const CHUNK_SIZE = 64 * 1024;
 const HIGH_WATER = 8 * 1024 * 1024;
 const LOW_WATER = 1 * 1024 * 1024;
 const RECONNECT_MS = 4000;
+// Files larger than this use the resumable, stream-to-disk "large transfer"
+// path (handshake + offsets + disk writes). Smaller ones use the simple instant
+// in-memory path so text, screenshots and small files still arrive with no
+// prompt and keep an inline preview.
+const LARGE_THRESHOLD = 50 * 1024 * 1024; // 50 MB
 
 // Options for `new Peer(...)`. If VITE_PEER_HOST is set we use our own signaling
 // server (reliable); otherwise we fall back to the public PeerJS cloud.
@@ -55,18 +61,21 @@ function uuid() {
   return crypto.randomUUID();
 }
 
-export function createMesh({ onItem, onProgress, onChange, onPaired, onLog }) {
+export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIncoming }) {
   const self = getSelf();
   let peer = null; // (re)created by startPeer(); may be rebuilt to reclaim our id
 
   const conns = new Map(); // deviceId -> open DataConnection
-  const assembling = new Map(); // fileId -> { meta, chunks, received }
+  const assembling = new Map(); // fileId -> { meta, chunks, received } (small files)
+  const incoming = new Map(); // transferId -> large-file receive state
+  const outgoing = new Map(); // transferId -> large-file send state
   const seen = []; // recent msgIds (loop/dedupe guard)
   const seenSet = new Set();
   let reconnectTimer = null;
   let restartTimer = null;
   let destroyed = false;
   let brokerReady = false;
+  let wakeLock = null; // screen wake lock held while a big transfer is running
   const pendingJoins = []; // pairing payloads waiting for the peer to open
 
   const notify = () => onChange && onChange();
@@ -92,6 +101,11 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog }) {
 
   function openConns() {
     return [...conns.values()].filter((c) => c && c.open);
+  }
+
+  function deviceName(id) {
+    const d = getDevices().find((x) => x.id === id);
+    return d ? d.name : "A device";
   }
 
   // --- Connection lifecycle -------------------------------------------------
@@ -140,6 +154,7 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog }) {
       if (msg.name && msg.name !== dev.name) upsertDevice({ id: dev.id, name: msg.name });
       conn.send({ t: "rules", rules: getRules() }); // share chain state
       log(`connected to ${msg.name || dev.name}`);
+      resumeIncomingFrom(dev.id); // pick up any interrupted large transfer
       notify();
       return;
     }
@@ -224,6 +239,22 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog }) {
   // --- Receiving + relaying data -------------------------------------------
 
   function handleDataMessage(fromId, msg) {
+    // Large-file transfers are strictly point-to-point: their control messages
+    // and chunks are never deduped-dropped (each chunk is unique anyway) and
+    // never relayed along chains (you don't fan a 500 GB stream out to a mesh).
+    if (msg.t === "file-accept") {
+      onFileAccept(fromId, msg);
+      return;
+    }
+    if (msg.t === "file-cancel") {
+      onFileCancel(fromId, msg);
+      return;
+    }
+    if (msg.large) {
+      onLargeIncoming(fromId, msg);
+      return;
+    }
+
     if (msg.msgId) {
       if (seenSet.has(msg.msgId)) return; // already handled (loop guard)
       rememberSeen(msg.msgId);
@@ -289,6 +320,164 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog }) {
     }
   }
 
+  // --- Large-file receiving (stream to disk, resumable) --------------------
+
+  function incomingList() {
+    return [...incoming.values()].map((e) => ({
+      transferId: e.transferId,
+      from: deviceName(e.fromId),
+      name: e.meta.name,
+      size: e.meta.size,
+      received: e.received,
+      status: e.status, // "pending" | "receiving" | "done"
+      toMemory: e.toMemory,
+      relay: e.relay,
+    }));
+  }
+
+  function emitIncoming() {
+    onIncoming && onIncoming(incomingList());
+  }
+
+  async function onLargeIncoming(fromId, msg) {
+    if (msg.t === "file-meta") {
+      // A new large file is on offer. Don't touch disk yet — surface it to the
+      // UI so the user can choose where to save it (that click is the gesture
+      // the save-picker needs). An interrupted-then-resumed transfer re-sends
+      // meta, so keep any existing progress.
+      if (!incoming.has(msg.transferId)) {
+        incoming.set(msg.transferId, {
+          transferId: msg.transferId,
+          fromId,
+          meta: msg,
+          received: 0,
+          writable: null,
+          handle: null,
+          chunks: null,
+          toMemory: false,
+          relay: false,
+          status: "pending",
+        });
+      }
+      emitIncoming();
+      notify();
+      return;
+    }
+
+    const entry = incoming.get(msg.transferId);
+    if (!entry) return;
+
+    if (msg.t === "file-chunk") {
+      const offset = msg.offset || 0;
+      const data = msg.data;
+      if (entry.writable) {
+        // Positional write — robust to a resume that jumps to an offset.
+        try {
+          await entry.writable.write({ type: "write", position: offset, data });
+        } catch {
+          return;
+        }
+      } else if (entry.chunks) {
+        entry.chunks.push(data);
+      } else {
+        return; // not accepted yet; ignore stray chunk
+      }
+      entry.received = Math.max(entry.received, offset + data.byteLength);
+      const progress = entry.meta.size ? entry.received / entry.meta.size : 0;
+      onProgress && onProgress({ id: entry.transferId, name: entry.meta.name, progress, dir: "in" });
+      return;
+    }
+
+    if (msg.t === "file-end") {
+      entry.status = "done";
+      if (entry.writable) {
+        try {
+          await entry.writable.close();
+        } catch {
+          /* ignore */
+        }
+      }
+      let blob = null;
+      let url = null;
+      if (entry.chunks) {
+        blob = new Blob(entry.chunks, { type: entry.meta.mime });
+        url = URL.createObjectURL(blob);
+      }
+      onItem &&
+        onItem({
+          id: entry.transferId,
+          dir: "in",
+          from: deviceName(entry.fromId),
+          kind: entry.meta.kind,
+          name: entry.meta.name,
+          mime: entry.meta.mime,
+          size: entry.meta.size,
+          blob,
+          url,
+          saved: !!entry.handle, // written straight to disk, no object URL needed
+          at: Date.now(),
+        });
+      onProgress && onProgress({ id: entry.transferId, done: true });
+      incoming.delete(entry.transferId);
+      emitIncoming();
+      maybeReleaseWakeLock();
+      notify();
+      return;
+    }
+  }
+
+  // Called from the UI (a user click) to accept an offered large file. Opens the
+  // save location, tells the sender to start, and begins watching the path.
+  async function acceptIncoming(transferId) {
+    const entry = incoming.get(transferId);
+    if (!entry) return { ok: false, reason: "that transfer is no longer offered" };
+    if (canStreamToDisk()) {
+      try {
+        const { handle, writable } = await openSaveStream(entry.meta.name);
+        entry.handle = handle;
+        entry.writable = writable;
+      } catch {
+        return { ok: false, reason: "no save location chosen" };
+      }
+    } else {
+      // Fallback for browsers without the File System Access API: buffer in RAM.
+      entry.chunks = [];
+      entry.toMemory = true;
+    }
+    entry.status = "receiving";
+    await requestWakeLock();
+    sendAccept(entry);
+    checkRelay(entry.fromId).then((isRelay) => {
+      entry.relay = isRelay;
+      emitIncoming();
+    });
+    emitIncoming();
+    notify();
+    return { ok: true };
+  }
+
+  function sendAccept(entry) {
+    const conn = conns.get(entry.fromId);
+    if (conn && conn.open) {
+      conn.send({
+        t: "file-accept",
+        transferId: entry.transferId,
+        resumeFrom: entry.received || 0,
+      });
+    }
+  }
+
+  // When a sender reconnects, re-send our accept for any transfer still in
+  // flight so it resumes from exactly where it stopped.
+  function resumeIncomingFrom(deviceId) {
+    for (const entry of incoming.values()) {
+      if (entry.fromId === deviceId && entry.status === "receiving") {
+        log(`resuming "${entry.meta.name}" from ${Math.round((entry.received / (entry.meta.size || 1)) * 100)}%`);
+        sendAccept(entry);
+      }
+    }
+  }
+
   // --- Sending --------------------------------------------------------------
 
   function envelope() {
@@ -332,8 +521,15 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog }) {
   async function sendFile(file, targetId) {
     const targets = targetsFor(targetId);
     if (!targets.length) return 0;
-    const fileId = uuid();
     const kind = (file.type || "").startsWith("image/") ? "image" : "file";
+
+    // Big files take the resumable, stream-to-disk path.
+    if (file.size > LARGE_THRESHOLD) {
+      return sendLargeFile(file, kind, targets);
+    }
+
+    // Small files: the original instant in-memory path (no handshake, no prompt).
+    const fileId = uuid();
     const meta = {
       t: "file-meta",
       fileId,
@@ -370,6 +566,252 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog }) {
         at: Date.now(),
       });
     return targets.length;
+  }
+
+  // Offer a large file. We send metadata to each target and then wait: a target
+  // only starts getting chunks once it has accepted (chosen a save location).
+  // Each target streams independently and resumes on its own after a drop.
+  function sendLargeFile(file, kind, targets) {
+    const transferId = uuid();
+    const out = {
+      transferId,
+      file,
+      kind,
+      conns: new Map(), // deviceId -> { offset, running }
+    };
+    outgoing.set(transferId, out);
+    const meta = {
+      t: "file-meta",
+      large: true,
+      transferId,
+      name: file.name || "file",
+      mime: file.type || "application/octet-stream",
+      size: file.size,
+      kind,
+      originId: self.id,
+      originName: self.name,
+    };
+    for (const c of targets) {
+      const id = connDeviceId(c);
+      if (!id) continue;
+      out.conns.set(id, { offset: 0, running: false });
+      c.send(meta);
+    }
+    // "Waiting for the other device to accept" shows until a receiver accepts.
+    onProgress && onProgress({ id: transferId, name: meta.name, progress: 0, dir: "out", large: true, waiting: true });
+    return targets.length;
+  }
+
+  // Cancel a transfer from either side. The receiver declining an offer, or
+  // either side stopping one mid-flight, clears all its state, tells the other
+  // side, and lets the wake lock go.
+  function cancelTransfer(transferId) {
+    const inc = incoming.get(transferId);
+    if (inc) {
+      if (inc.writable) {
+        try {
+          inc.writable.close();
+        } catch {
+          /* ignore */
+        }
+      }
+      const conn = conns.get(inc.fromId);
+      if (conn && conn.open) conn.send({ t: "file-cancel", transferId });
+      incoming.delete(transferId);
+      onProgress && onProgress({ id: transferId, done: true });
+      emitIncoming();
+      maybeReleaseWakeLock();
+      notify();
+      return { ok: true };
+    }
+    const out = outgoing.get(transferId);
+    if (out) {
+      for (const id of out.conns.keys()) {
+        const c = conns.get(id);
+        if (c && c.open) c.send({ t: "file-cancel", transferId });
+      }
+      outgoing.delete(transferId);
+      onProgress && onProgress({ id: transferId, done: true });
+      maybeReleaseWakeLock();
+      notify();
+      return { ok: true };
+    }
+    return { ok: false };
+  }
+
+  // The other side cancelled/declined. Tear down our matching state.
+  function onFileCancel(fromId, msg) {
+    const inc = incoming.get(msg.transferId);
+    if (inc && inc.fromId === fromId) {
+      if (inc.writable) {
+        try {
+          inc.writable.close();
+        } catch {
+          /* ignore */
+        }
+      }
+      incoming.delete(msg.transferId);
+      onProgress && onProgress({ id: msg.transferId, done: true });
+      emitIncoming();
+      maybeReleaseWakeLock();
+      log(`"${inc.meta.name}" was cancelled by the sender`);
+      notify();
+      return;
+    }
+    const out = outgoing.get(msg.transferId);
+    if (out) {
+      out.conns.delete(fromId); // this receiver declined; others may continue
+      log(`a receiver declined "${out.file.name}"`);
+      if (out.conns.size === 0) {
+        outgoing.delete(msg.transferId);
+        onProgress && onProgress({ id: msg.transferId, done: true });
+        maybeReleaseWakeLock();
+      }
+      notify();
+    }
+  }
+
+  // The receiver accepted (or reconnected and re-accepted): start/continue
+  // streaming to that device from the offset it reports.
+  function onFileAccept(fromId, msg) {
+    const out = outgoing.get(msg.transferId);
+    if (!out) return;
+    driveOutgoing(out, fromId, msg.resumeFrom || 0);
+  }
+
+  async function driveOutgoing(out, connId, resumeFrom) {
+    let st = out.conns.get(connId);
+    if (!st) {
+      st = { offset: 0, running: false };
+      out.conns.set(connId, st);
+    }
+    st.offset = resumeFrom;
+    if (st.running) return; // already streaming to this device
+    st.running = true;
+    await requestWakeLock();
+
+    const file = out.file;
+    try {
+      while (st.offset < file.size) {
+        // Stop if this transfer (or just this receiver) was cancelled/declined.
+        if (!outgoing.has(out.transferId) || !out.conns.has(connId)) {
+          st.running = false;
+          return;
+        }
+        const conn = conns.get(connId);
+        if (!conn || !conn.open) {
+          st.running = false; // dropped — keep offset, wait for re-accept
+          return;
+        }
+        const end = Math.min(st.offset + CHUNK_SIZE, file.size);
+        const buffer = await file.slice(st.offset, end).arrayBuffer();
+        await waitForDrain([conn]);
+        const live = conns.get(connId);
+        if (!live || !live.open) {
+          st.running = false;
+          return;
+        }
+        live.send({ t: "file-chunk", large: true, transferId: out.transferId, offset: st.offset, data: buffer });
+        st.offset = end;
+        onProgress && onProgress({ id: out.transferId, name: file.name, progress: st.offset / file.size, dir: "out" });
+      }
+      const conn = conns.get(connId);
+      if (conn && conn.open) conn.send({ t: "file-end", large: true, transferId: out.transferId });
+      st.running = false;
+      finishOutgoingIfDone(out);
+    } catch (e) {
+      st.running = false;
+      log(`large transfer error: ${e && e.message ? e.message : "unknown"}`);
+    }
+  }
+
+  function finishOutgoingIfDone(out) {
+    const everyDone = [...out.conns.values()].every((s) => s.offset >= out.file.size);
+    if (!everyDone) return;
+    onItem &&
+      onItem({
+        id: out.transferId,
+        dir: "out",
+        from: self.name,
+        kind: out.kind,
+        name: out.file.name,
+        mime: out.file.type,
+        size: out.file.size,
+        blob: out.file,
+        url: URL.createObjectURL(out.file),
+        at: Date.now(),
+      });
+    onProgress && onProgress({ id: out.transferId, done: true });
+    outgoing.delete(out.transferId);
+    maybeReleaseWakeLock();
+  }
+
+  // --- Keep-alive + connection quality -------------------------------------
+
+  function anyTransferActive() {
+    if (outgoing.size > 0) return true;
+    for (const e of incoming.values()) if (e.status === "receiving") return true;
+    return false;
+  }
+
+  async function requestWakeLock() {
+    try {
+      if (!wakeLock && navigator.wakeLock) {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wakeLock.addEventListener && wakeLock.addEventListener("release", () => {
+          wakeLock = null;
+        });
+      }
+    } catch {
+      /* wake lock is best-effort; a transfer still works without it */
+    }
+  }
+
+  function maybeReleaseWakeLock() {
+    if (!anyTransferActive() && wakeLock) {
+      try {
+        wakeLock.release();
+      } catch {
+        /* ignore */
+      }
+      wakeLock = null;
+    }
+  }
+
+  const onVisibility = () => {
+    if (document.visibilityState === "visible" && anyTransferActive()) requestWakeLock();
+  };
+  document.addEventListener("visibilitychange", onVisibility);
+
+  // Is the live connection to a device going through a TURN relay (slow, capped)
+  // rather than directly? Large transfers warn when it is.
+  async function checkRelay(deviceId) {
+    try {
+      const conn = conns.get(deviceId);
+      const pc = conn && conn.peerConnection;
+      if (!pc || !pc.getStats) return false;
+      const stats = await pc.getStats();
+      let selectedPairId = null;
+      let localId = null;
+      let remoteId = null;
+      stats.forEach((r) => {
+        if (r.type === "transport" && r.selectedCandidatePairId) selectedPairId = r.selectedCandidatePairId;
+      });
+      stats.forEach((r) => {
+        if (r.type === "candidate-pair" && (r.id === selectedPairId || (!selectedPairId && (r.selected || r.nominated) && r.state === "succeeded"))) {
+          localId = r.localCandidateId;
+          remoteId = r.remoteCandidateId;
+        }
+      });
+      let relay = false;
+      stats.forEach((r) => {
+        if (r.type === "local-candidate" && r.id === localId && r.candidateType === "relay") relay = true;
+        if (r.type === "remote-candidate" && r.id === remoteId && r.candidateType === "relay") relay = true;
+      });
+      return relay;
+    } catch {
+      return false;
+    }
   }
 
   // --- Pairing + device management -----------------------------------------
@@ -567,6 +1009,15 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog }) {
     if (restartTimer) clearTimeout(restartTimer);
     window.removeEventListener("pagehide", releaseOnUnload);
     window.removeEventListener("beforeunload", releaseOnUnload);
+    document.removeEventListener("visibilitychange", onVisibility);
+    if (wakeLock) {
+      try {
+        wakeLock.release();
+      } catch {
+        /* ignore */
+      }
+      wakeLock = null;
+    }
     try {
       if (peer && !peer.destroyed) peer.destroy();
     } catch {
@@ -581,9 +1032,12 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog }) {
       rules: getActiveRules(),
       statuses: statuses(),
       brokerReady,
+      incoming: incomingList(),
     }),
     sendText,
     sendFile,
+    acceptIncoming,
+    cancelTransfer,
     joinFromPayload,
     revoke,
     setRule,
