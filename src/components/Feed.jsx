@@ -1,4 +1,5 @@
 import Icon from "./Icon.jsx";
+import { canStreamToDisk } from "../lib/largefile.js";
 
 function formatSize(bytes) {
   if (bytes == null) return "";
@@ -57,9 +58,9 @@ function Row({ item }) {
             <Icon name="download" />
           </a>
         ) : item.saved ? (
-          <span className="item__meta item__meta--ok">saved to disk</span>
+          <span className="item__meta item__meta--ok">saved</span>
         ) : (
-          <span className="item__meta">too large to keep</span>
+          <span className="item__meta">not kept in history</span>
         )}
       </div>
     );
@@ -97,6 +98,9 @@ export default function Feed({
 }) {
   const incomingById = new Map(incoming.map((o) => [o.transferId, o]));
   const offers = incoming.filter((o) => o.status === "pending");
+  // Browsers without the save-to-disk capability (Firefox, iOS, most mobile)
+  // hold an incoming file in memory, which can fail on very large files.
+  const memoryOnly = !canStreamToDisk();
 
   // Live progress comes from `transfers` (updated every chunk). For a large
   // incoming transfer we enrich that row with the offer's disk/relay detail.
@@ -121,15 +125,21 @@ export default function Feed({
             <div className="offer__name">{o.name}</div>
             <div className="offer__meta">
               From {o.from}
-              {o.size ? ` · ${formatSize(o.size)}` : ""} · large file
+              {o.size ? ` · ${formatSize(o.size)}` : ""}
             </div>
+            {memoryOnly && (
+              <div className="offer__warn">
+                This browser can't save very large files directly — a big file may run
+                out of memory. For large files, receive on Chrome or Edge.
+              </div>
+            )}
           </div>
           <div className="offer__actions">
             <button className="btn btn--ghost btn--small" onClick={() => onCancel && onCancel(o.transferId)}>
               Decline
             </button>
             <button className="btn btn--primary btn--small" onClick={() => onAccept && onAccept(o.transferId)}>
-              Save…
+              {memoryOnly ? "Receive" : "Save…"}
             </button>
           </div>
         </div>
@@ -155,10 +165,7 @@ export default function Feed({
             : `Sending ${t.name} — ${pct}%`;
         } else {
           text = `Receiving ${t.name} — ${pct}%`;
-          if (o) {
-            text += o.toMemory ? " · in memory" : " · to disk";
-            if (o.relay) text += " · relayed (slower)";
-          }
+          if (o && o.relay) text += " · slower connection";
         }
         const cancellable = !!o || (t.dir === "out" && t.large);
         return (
