@@ -10,7 +10,8 @@ import {
   upsertRule,
   getPairingSecret,
 } from "./identity.js";
-import { canStreamToDisk, openSaveStream } from "./largefile.js";
+import { canStreamToDisk, openSaveStream, reopenForResume } from "./largefile.js";
+import { saveTransfer, listTransfers, deleteTransfer } from "./resume-store.js";
 
 // The mesh keeps a live connection to every paired device that's currently
 // online, re-connecting automatically. It also relays items along the chains
@@ -40,6 +41,12 @@ const RECONNECT_MS = 4000;
 // in-memory path so text, screenshots and small files still arrive with no
 // prompt and keep an inline preview.
 const LARGE_THRESHOLD = 50 * 1024 * 1024; // 50 MB
+// How often a receiving file is flushed to the real file on disk. The File
+// System Access API buffers writes in a swap file and only commits them on
+// close(), so we close-and-reopen every so often — otherwise a crash would
+// leave the on-disk file empty and "resume" would restart from zero. This also
+// bounds how much progress a crash can cost to one interval.
+const COMMIT_INTERVAL = 128 * 1024 * 1024; // 128 MB
 
 // Options for `new Peer(...)`. If VITE_PEER_HOST is set we use our own signaling
 // server (reliable); otherwise we fall back to the public PeerJS cloud.
@@ -329,7 +336,7 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
       name: e.meta.name,
       size: e.meta.size,
       received: e.received,
-      status: e.status, // "pending" | "receiving" | "done"
+      status: e.status, // "pending" | "receiving" | "interrupted"
       toMemory: e.toMemory,
       relay: e.relay,
     }));
@@ -371,18 +378,30 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
       const offset = msg.offset || 0;
       const data = msg.data;
       if (entry.writable) {
-        // Positional write — robust to a resume that jumps to an offset.
-        try {
-          await entry.writable.write({ type: "write", position: offset, data });
-        } catch {
-          return;
-        }
+        // Serialise writes for this file (chunks can arrive faster than they're
+        // written) and flush to the real file on disk every COMMIT_INTERVAL, so
+        // a crash resumes from a real on-disk size rather than from zero.
+        entry.writeChain = (entry.writeChain || Promise.resolve()).then(async () => {
+          try {
+            await entry.writable.write({ type: "write", position: offset, data });
+            entry.received = Math.max(entry.received, offset + data.byteLength);
+            entry.sinceCommit = (entry.sinceCommit || 0) + data.byteLength;
+            if (entry.sinceCommit >= COMMIT_INTERVAL) {
+              entry.sinceCommit = 0;
+              await entry.writable.close(); // commit buffered bytes to disk
+              entry.writable = await entry.handle.createWritable({ keepExistingData: true });
+            }
+          } catch {
+            // A single failed chunk is survivable — positional writes are
+            // idempotent, so the sender can re-send it on resume.
+          }
+        });
       } else if (entry.chunks) {
         entry.chunks.push(data);
+        entry.received = Math.max(entry.received, offset + data.byteLength);
       } else {
         return; // not accepted yet; ignore stray chunk
       }
-      entry.received = Math.max(entry.received, offset + data.byteLength);
       const progress = entry.meta.size ? entry.received / entry.meta.size : 0;
       onProgress && onProgress({ id: entry.transferId, name: entry.meta.name, progress, dir: "in" });
       return;
@@ -392,6 +411,7 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
       entry.status = "done";
       if (entry.writable) {
         try {
+          await (entry.writeChain || Promise.resolve()); // let queued writes finish
           await entry.writable.close();
         } catch {
           /* ignore */
@@ -419,11 +439,76 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
         });
       onProgress && onProgress({ id: entry.transferId, done: true });
       incoming.delete(entry.transferId);
+      deleteTransfer(entry.transferId); // finished — drop its durable record
       emitIncoming();
       maybeReleaseWakeLock();
       notify();
       return;
     }
+  }
+
+  // On startup, re-surface any large transfer that was interrupted by a reload
+  // or restart, so the user can carry it on. We don't touch the file yet — that
+  // needs a click to re-grant permission (handled in resumeIncoming).
+  async function loadPersisted() {
+    const records = await listTransfers();
+    let added = false;
+    const STALE_MS = 7 * 24 * 60 * 60 * 1000; // forget interrupted transfers after a week
+    for (const r of records) {
+      if (r.role !== "in" || incoming.has(r.transferId)) continue;
+      if (r.updatedAt && Date.now() - r.updatedAt > STALE_MS) {
+        deleteTransfer(r.transferId); // too old to still be wanted
+        continue;
+      }
+      incoming.set(r.transferId, {
+        transferId: r.transferId,
+        fromId: r.fromId,
+        meta: { name: r.name, size: r.size, mime: r.mime, kind: r.kind },
+        received: 0,
+        writable: null,
+        handle: r.handle || null,
+        chunks: null,
+        toMemory: false,
+        relay: false,
+        status: "interrupted",
+      });
+      added = true;
+    }
+    if (added) {
+      emitIncoming();
+      notify();
+    }
+  }
+
+  // Carry on an interrupted incoming transfer. Re-opens the partial file (which
+  // re-requests permission — hence the click), reads how much is already there,
+  // and tells the sender to continue from that byte the moment it's reachable.
+  async function resumeIncoming(transferId) {
+    const entry = incoming.get(transferId);
+    if (!entry || entry.status !== "interrupted") return { ok: false };
+    if (!entry.handle) {
+      incoming.delete(transferId);
+      deleteTransfer(transferId);
+      emitIncoming();
+      return { ok: false, reason: "nothing left to resume" };
+    }
+    try {
+      const { writable, size } = await reopenForResume(entry.handle);
+      entry.writable = writable;
+      entry.received = size;
+    } catch {
+      return { ok: false, reason: "couldn't re-open the file" };
+    }
+    entry.status = "receiving";
+    await requestWakeLock();
+    sendAccept(entry); // if the sender is connected right now
+    checkRelay(entry.fromId).then((isRelay) => {
+      entry.relay = isRelay;
+      emitIncoming();
+    });
+    emitIncoming();
+    notify();
+    return { ok: true };
   }
 
   // Called from the UI (a user click) to accept an offered large file. Opens the
@@ -436,11 +521,23 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
         const { handle, writable } = await openSaveStream(entry.meta.name);
         entry.handle = handle;
         entry.writable = writable;
+        // Remember this transfer on disk so it survives a reload or restart.
+        saveTransfer({
+          transferId: entry.transferId,
+          role: "in",
+          fromId: entry.fromId,
+          handle,
+          name: entry.meta.name,
+          size: entry.meta.size,
+          mime: entry.meta.mime,
+          kind: entry.meta.kind,
+        });
       } catch {
         return { ok: false, reason: "no save location chosen" };
       }
     } else {
       // Fallback for browsers without the File System Access API: buffer in RAM.
+      // (Can't be persisted, so these transfers don't survive a restart.)
       entry.chunks = [];
       entry.toMemory = true;
     }
@@ -618,6 +715,7 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
       const conn = conns.get(inc.fromId);
       if (conn && conn.open) conn.send({ t: "file-cancel", transferId });
       incoming.delete(transferId);
+      deleteTransfer(transferId);
       onProgress && onProgress({ id: transferId, done: true });
       emitIncoming();
       maybeReleaseWakeLock();
@@ -651,6 +749,7 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
         }
       }
       incoming.delete(msg.transferId);
+      deleteTransfer(msg.transferId);
       onProgress && onProgress({ id: msg.transferId, done: true });
       emitIncoming();
       maybeReleaseWakeLock();
@@ -992,6 +1091,17 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
   // leave a ghost that blocks the next session (the cause of unavailable-id).
   const releaseOnUnload = (e) => {
     if (e && e.type === "pagehide" && e.persisted) return; // bfcache, keep peer
+    // Best-effort flush of any receiving file, so a deliberate reload/close
+    // commits its bytes to disk rather than losing the last unwritten slab.
+    for (const entry of incoming.values()) {
+      if (entry.writable) {
+        try {
+          entry.writable.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
     try {
       if (peer && !peer.destroyed) peer.destroy();
     } catch {
@@ -1002,6 +1112,7 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
   window.addEventListener("beforeunload", releaseOnUnload);
 
   startPeer();
+  loadPersisted(); // re-surface any transfer interrupted by a reload/restart
 
   function destroy() {
     destroyed = true;
@@ -1037,6 +1148,7 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
     sendText,
     sendFile,
     acceptIncoming,
+    resumeIncoming,
     cancelTransfer,
     joinFromPayload,
     revoke,

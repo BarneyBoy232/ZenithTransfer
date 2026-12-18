@@ -39,6 +39,7 @@ export default function App() {
     sendText,
     sendFile,
     acceptIncoming,
+    resumeIncoming,
     cancelTransfer,
     revoke,
     setRule,
@@ -107,6 +108,7 @@ export default function App() {
           transfers={transfers}
           incoming={incoming}
           onAccept={acceptIncoming}
+          onResume={resumeIncoming}
           onCancel={cancelTransfer}
         />
       </main>

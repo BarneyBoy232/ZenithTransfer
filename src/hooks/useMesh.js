@@ -122,6 +122,7 @@ export function useMesh({ onItem } = {}) {
   const sendText = useCallback((kind, content, targetId) => meshRef.current?.sendText(kind, content, targetId), []);
   const sendFile = useCallback((file, targetId) => meshRef.current?.sendFile(file, targetId), []);
   const acceptIncoming = useCallback((transferId) => meshRef.current?.acceptIncoming(transferId), []);
+  const resumeIncoming = useCallback((transferId) => meshRef.current?.resumeIncoming(transferId), []);
   const cancelTransfer = useCallback((transferId) => meshRef.current?.cancelTransfer(transferId), []);
   const revoke = useCallback((id) => meshRef.current?.revoke(id), []);
   const setRule = useCallback((rule) => meshRef.current?.setRule(rule), []);
@@ -161,6 +162,7 @@ export function useMesh({ onItem } = {}) {
     sendText,
     sendFile,
     acceptIncoming,
+    resumeIncoming,
     cancelTransfer,
     revoke,
     setRule,

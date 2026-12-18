@@ -20,3 +20,20 @@ export async function openSaveStream(suggestedName) {
   const writable = await handle.createWritable();
   return { handle, writable };
 }
+
+// Re-open a file handle that was saved from a previous session (after a reload
+// or restart) so a transfer can carry on. Permission is NOT remembered across a
+// restart, so this re-requests it — which requires a user gesture, so it must
+// be called from a click. Returns { writable, size }, where size is how many
+// bytes are already on disk — exactly the byte to resume from. keepExistingData
+// means the bytes already written are preserved, not truncated.
+export async function reopenForResume(handle) {
+  const opts = { mode: "readwrite" };
+  let perm = await handle.queryPermission(opts);
+  if (perm !== "granted") perm = await handle.requestPermission(opts);
+  if (perm !== "granted") throw new Error("permission denied");
+  const file = await handle.getFile();
+  const size = file.size;
+  const writable = await handle.createWritable({ keepExistingData: true });
+  return { writable, size };
+}

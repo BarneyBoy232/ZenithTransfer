@@ -888,6 +888,19 @@ body {
   gap: 8px;
 }
 
+/* A paused/interrupted transfer the user already started — resumable, but not a
+   live, time-sensitive offer from someone sending right now. Deliberately
+   quieter than .offer (neutral card instead of the accent wrapper) so the two
+   read apart at a glance. The accent stays only on the Resume button, which is
+   the one action. */
+.offer--paused {
+  border-color: var(--border);
+  background: var(--card);
+}
+.offer--paused .offer__icon {
+  color: var(--muted);
+}
+
 /* Cancel/stop control on an in-flight transfer row */
 .progress__row {
   display: flex;

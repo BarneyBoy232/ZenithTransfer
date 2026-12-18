@@ -1,3 +1,4 @@
+import { useState } from "react";
 import Icon from "./Icon.jsx";
 import { canStreamToDisk } from "../lib/largefile.js";
 
@@ -92,12 +93,30 @@ export default function Feed({
   transfers,
   incoming = [],
   onAccept,
+  onResume,
   onCancel,
   label = "Activity",
   emptyText = "Anything you send or receive appears here.",
 }) {
   const incomingById = new Map(incoming.map((o) => [o.transferId, o]));
   const offers = incoming.filter((o) => o.status === "pending");
+  const interrupted = incoming.filter((o) => o.status === "interrupted");
+
+  // Accept/Resume can fail (permission denied, saved file gone). Surface the
+  // reason on the card instead of the click doing nothing.
+  const [errors, setErrors] = useState({});
+  const run = async (fn, id) => {
+    const res = await (fn && fn(id));
+    if (res && res.ok === false) {
+      setErrors((e) => ({ ...e, [id]: res.reason || "couldn't continue" }));
+    } else {
+      setErrors((e) => {
+        const next = { ...e };
+        delete next[id];
+        return next;
+      });
+    }
+  };
   // Browsers without the save-to-disk capability (Firefox, iOS, most mobile)
   // hold an incoming file in memory, which can fail on very large files.
   const memoryOnly = !canStreamToDisk();
@@ -110,7 +129,11 @@ export default function Feed({
   const connecting = incoming.filter((o) => o.status === "receiving" && !transfers[o.transferId]);
 
   const empty =
-    offers.length === 0 && active.length === 0 && connecting.length === 0 && items.length === 0;
+    offers.length === 0 &&
+    interrupted.length === 0 &&
+    active.length === 0 &&
+    connecting.length === 0 &&
+    items.length === 0;
 
   return (
     <section className="feed">
@@ -133,13 +156,35 @@ export default function Feed({
                 receive on a computer using Chrome or Edge.
               </div>
             )}
+            {errors[o.transferId] && <div className="offer__warn">{errors[o.transferId]}</div>}
           </div>
           <div className="offer__actions">
             <button className="btn btn--ghost btn--small" onClick={() => onCancel && onCancel(o.transferId)}>
               Decline
             </button>
-            <button className="btn btn--primary btn--small" onClick={() => onAccept && onAccept(o.transferId)}>
+            <button className="btn btn--primary btn--small" onClick={() => run(onAccept, o.transferId)}>
               {memoryOnly ? "Receive" : "Save…"}
+            </button>
+          </div>
+        </div>
+      ))}
+
+      {interrupted.map((o) => (
+        <div key={o.transferId} className="offer offer--paused">
+          <div className="offer__icon"><Icon name="download" /></div>
+          <div className="offer__body">
+            <div className="offer__name">{o.name}</div>
+            <div className="offer__meta">
+              Interrupted{o.size ? ` · ${formatSize(o.size)}` : ""} · picks up where it stopped
+            </div>
+            {errors[o.transferId] && <div className="offer__warn">{errors[o.transferId]}</div>}
+          </div>
+          <div className="offer__actions">
+            <button className="btn btn--ghost btn--small" onClick={() => onCancel && onCancel(o.transferId)}>
+              Discard
+            </button>
+            <button className="btn btn--primary btn--small" onClick={() => run(onResume, o.transferId)}>
+              Resume
             </button>
           </div>
         </div>
@@ -148,7 +193,7 @@ export default function Feed({
       {connecting.map((o) => (
         <div key={o.transferId} className="progress">
           <div className="progress__row">
-            <div className="progress__label">Receiving {o.name} — connecting…</div>
+            <div className="progress__label">Receiving {o.name} — waiting for {o.from} to come back online…</div>
             <button className="progress__cancel" onClick={() => onCancel && onCancel(o.transferId)}>Cancel</button>
           </div>
           <div className="progress__bar"><div className="progress__fill" style={{ width: "0%" }} /></div>
