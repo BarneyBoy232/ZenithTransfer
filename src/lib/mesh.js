@@ -10,7 +10,7 @@ import {
   upsertRule,
   getPairingSecret,
 } from "./identity.js";
-import { canStreamToDisk, openSaveStream, reopenForResume } from "./largefile.js";
+import { canStreamToDisk, openSaveStream, reopenForResume, removeFile } from "./largefile.js";
 import { saveTransfer, listTransfers, deleteTransfer } from "./resume-store.js";
 
 // The mesh keeps a live connection to every paired device that's currently
@@ -702,16 +702,20 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
   // Cancel a transfer from either side. The receiver declining an offer, or
   // either side stopping one mid-flight, clears all its state, tells the other
   // side, and lets the wake lock go.
-  function cancelTransfer(transferId) {
+  async function cancelTransfer(transferId) {
     const inc = incoming.get(transferId);
     if (inc) {
       if (inc.writable) {
         try {
-          inc.writable.close();
+          await (inc.writeChain || Promise.resolve()); // finish any queued write first
+          await inc.writable.close();
         } catch {
           /* ignore */
         }
       }
+      // The user chose to discard this — remove the partial file too, rather
+      // than leave a half-written file on disk looking like a complete one.
+      if (inc.handle) await removeFile(inc.handle);
       const conn = conns.get(inc.fromId);
       if (conn && conn.open) conn.send({ t: "file-cancel", transferId });
       incoming.delete(transferId);
@@ -738,16 +742,20 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
   }
 
   // The other side cancelled/declined. Tear down our matching state.
-  function onFileCancel(fromId, msg) {
+  async function onFileCancel(fromId, msg) {
     const inc = incoming.get(msg.transferId);
     if (inc && inc.fromId === fromId) {
       if (inc.writable) {
         try {
-          inc.writable.close();
+          await (inc.writeChain || Promise.resolve());
+          await inc.writable.close();
         } catch {
           /* ignore */
         }
       }
+      // Sender cancelled — the receiver can't resume this, so clear the partial
+      // file too rather than leave a half-written file looking complete.
+      if (inc.handle) await removeFile(inc.handle);
       incoming.delete(msg.transferId);
       deleteTransfer(msg.transferId);
       onProgress && onProgress({ id: msg.transferId, done: true });

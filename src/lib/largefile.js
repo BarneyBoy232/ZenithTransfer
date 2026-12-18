@@ -37,3 +37,26 @@ export async function reopenForResume(handle) {
   const writable = await handle.createWritable({ keepExistingData: true });
   return { writable, size };
 }
+
+// Delete the partial file a discarded transfer left on disk, so the user is
+// never left with a half-written file sitting under its real name looking
+// complete. Prefers a real delete; if the browser can't, empties the file to 0
+// bytes so it can't masquerade as a finished download. Best-effort either way.
+export async function removeFile(handle) {
+  if (!handle) return;
+  try {
+    if (typeof handle.remove === "function") {
+      await handle.remove();
+      return;
+    }
+  } catch {
+    /* fall through to truncate */
+  }
+  try {
+    const writable = await handle.createWritable();
+    await writable.truncate(0);
+    await writable.close();
+  } catch {
+    /* ignore — nothing more we can do */
+  }
+}
