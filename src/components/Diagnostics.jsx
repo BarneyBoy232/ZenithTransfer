@@ -24,14 +24,14 @@ export default function Diagnostics({ self, brokerReady, logs }) {
     <section className="diag">
       <button className="section-toggle" onClick={() => setOpen((v) => !v)}>
         <span>Connection details</span>
-        <span className="section-toggle__hint">{open ? "hide" : brokerReady ? "connected" : "troubleshoot"}</span>
+        <span className="section-toggle__hint">{open ? "hide" : brokerReady ? "online" : "troubleshoot"}</span>
       </button>
 
       {open && (
         <div className="diag__body">
           <div className="diag__row">
             <span className={`dot dot--${brokerReady ? "connected" : "waiting"}`} />
-            <span>{brokerReady ? "Matchmaker connected — this device is findable" : "Connecting to matchmaker…"}</span>
+            <span>{brokerReady ? "Online — your other devices can find this one" : "Connecting…"}</span>
           </div>
           <div className="diag__id">This device id: <code>{self?.id}</code></div>
 

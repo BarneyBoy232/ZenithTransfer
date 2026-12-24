@@ -9,6 +9,7 @@ import {
   mergeRules,
   upsertRule,
   getPairingSecret,
+  newPairingSecret,
 } from "./identity.js";
 import { canStreamToDisk, openSaveStream, reopenForResume, removeFile } from "./largefile.js";
 import { saveTransfer, listTransfers, deleteTransfer } from "./resume-store.js";
@@ -954,6 +955,97 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
     }, 3500);
   }
 
+  // --- Connect with a short typeable code (desktop-friendly, no server) ------
+  // The host claims a short-lived rendezvous peer named after the code. Whoever
+  // connects to it is handed the host's real pairing details and then links
+  // through the normal pair handshake — exactly as if they'd scanned the QR.
+  // The rendezvous peer is separate from the mesh and is torn down on Done.
+  const CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"; // Crockford base32 (no I/L/O/U)
+  function makeCode() {
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+    return s;
+  }
+  function normalizeCode(code) {
+    return (code || "")
+      .toUpperCase()
+      .replace(/O/g, "0")
+      .replace(/[IL]/g, "1")
+      .replace(/U/g, "V")
+      .replace(/[^0-9A-Z]/g, "");
+  }
+
+  // Host side: start showing a code. onCode(code) fires once the rendezvous is
+  // live. Returns { stop } to retire it. Keeps the code live so several devices
+  // can join from it, like the QR.
+  function startCode(onCode) {
+    const secret = newPairingSecret(); // our main peer will accept a pair with this
+    let codePeer = null;
+    let stopped = false;
+    const claim = () => {
+      if (stopped) return;
+      const code = makeCode();
+      codePeer = new Peer("ztc-" + code, peerOptions());
+      codePeer.on("open", () => {
+        if (stopped) return;
+        log("code: ready — share it with the other device");
+        onCode && onCode(code);
+      });
+      codePeer.on("connection", (conn) => {
+        conn.on("open", () => conn.send({ t: "code-offer", id: self.id, name: self.name, secret }));
+      });
+      codePeer.on("error", (e) => {
+        // That code is already taken on the matchmaker — pick another and retry.
+        if (e && e.type === "unavailable-id") {
+          try { codePeer.destroy(); } catch { /* ignore */ }
+          claim();
+        }
+      });
+    };
+    claim();
+    return {
+      stop: () => {
+        stopped = true;
+        try { codePeer && codePeer.destroy(); } catch { /* ignore */ }
+      },
+    };
+  }
+
+  // Joiner side: connect to a code, receive the host's details, then pair.
+  function joinByCode(code, cb) {
+    const clean = normalizeCode(code);
+    if (clean.length < 6) return cb && cb({ ok: false, reason: "that code looks too short — check you've typed all of it" });
+    if (!peer || !peer.open) {
+      return cb && cb({ ok: false, reason: "this device isn't ready yet — try again in a moment" });
+    }
+    log("code: reaching the other device…");
+    const conn = peer.connect("ztc-" + clean, { reliable: true });
+    let done = false;
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      cb && cb(res);
+    };
+    conn.on("data", (msg) => {
+      if (msg && msg.t === "code-offer") {
+        joinFromPayload({ id: msg.id, name: msg.name, secret: msg.secret });
+        try { conn.close(); } catch { /* ignore */ }
+        finish({ ok: true });
+      }
+    });
+    conn.on("error", () =>
+      finish({ ok: false, reason: "couldn't reach that code — check it's right and still showing on the other device" })
+    );
+    setTimeout(() => {
+      if (!done) {
+        try { conn.close(); } catch { /* ignore */ }
+        finish({ ok: false, reason: "no answer — check the code is right and still showing on the other device" });
+      }
+    }, 12000);
+  }
+
   function revoke(id) {
     const conn = conns.get(id);
     if (conn && conn.open) conn.send({ t: "revoke", id: self.id });
@@ -1039,7 +1131,7 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
 
     peer.on("open", () => {
       brokerReady = true;
-      log("matchmaker: connected — this device is now findable");
+      log("online — your other devices can now find this one");
       while (pendingJoins.length) joinFromPayload(pendingJoins.shift());
       reconnectKnown();
       if (!reconnectTimer) reconnectTimer = setInterval(reconnectKnown, RECONNECT_MS);
@@ -1053,7 +1145,7 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
       // reconnect first; if that can't reclaim the id, startPeer's error handler
       // will schedule a full rebuild.
       brokerReady = false;
-      log("matchmaker: dropped — reconnecting…");
+      log("connection dropped — reconnecting…");
       notify();
       if (!destroyed && peer && !peer.destroyed) {
         try {
@@ -1082,13 +1174,13 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
         type === "socket-closed"
       ) {
         brokerReady = false;
-        log(`can't reach the matchmaker (${type}) — retrying…`);
+        log(`can't get online (${type}) — retrying…`);
         notify();
         scheduleRestart(3000);
         return;
       }
       if (type === "peer-unavailable") {
-        log("the other device isn't reachable on the matchmaker right now");
+        log("the other device isn't reachable right now");
         return;
       }
       log(`connection error: ${type}`);
@@ -1159,6 +1251,8 @@ export function createMesh({ onItem, onProgress, onChange, onPaired, onLog, onIn
     resumeIncoming,
     cancelTransfer,
     joinFromPayload,
+    startCode,
+    joinByCode,
     revoke,
     setRule,
     introduce,

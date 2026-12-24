@@ -148,6 +148,71 @@ body {
   margin: 0;
 }
 
+/* Connect with a code */
+.codeconn__choice {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.codeconn__show {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: flex-start;
+}
+.codeconn__code {
+  font-family: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 1.9rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--text);
+  background: var(--field);
+  border: 1px solid rgba(110, 168, 254, 0.35);
+  border-radius: 12px;
+  padding: 12px 18px;
+  user-select: all;
+}
+.codeconn__hint {
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin: 0;
+}
+.codeconn__row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.codeconn__input {
+  background: var(--field);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 9px 12px;
+  font-size: 1.05rem;
+  font-family: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  width: 180px;
+}
+.codeconn__ok {
+  color: var(--good);
+  font-size: 0.88rem;
+  margin: 8px 0 0;
+}
+.codeconn__warn {
+  color: var(--warn);
+  font-size: 0.88rem;
+  margin: 8px 0 0;
+}
+/* A resolved failure is a --bad state (matches the red status dot), not the
+   muted "still waiting" tone used by codeconn__warn. */
+.codeconn__bad {
+  color: var(--bad);
+  font-size: 0.88rem;
+  margin: 8px 0 0;
+}
+
 /* Status */
 .roombar__status {
   display: flex;
@@ -678,6 +743,16 @@ body {
 }
 .statuspill:hover {
   border-color: var(--accent);
+}
+/* Status is information, not a control — the gear opens Devices. */
+.statuspill--static {
+  cursor: default;
+}
+.statuspill--static:hover {
+  border-color: var(--border);
+}
+.statuspill--static.statuspill--on:hover {
+  border-color: rgba(110, 168, 254, 0.35);
 }
 .iconbtn {
   display: inline-flex;

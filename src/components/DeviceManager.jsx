@@ -100,7 +100,7 @@ export default function DeviceManager({
       </div>
 
       {devices.length === 0 && !adding && (
-        <p className="devices__empty">No devices linked yet. Tap “Add device” and scan the code on your other phone or computer — they stay linked until you revoke them.</p>
+        <p className="devices__empty">No devices linked yet. Tap “Add device” and scan the QR code on your other phone or computer — they stay linked until you revoke them.</p>
       )}
 
       <ul className="devices__list">
@@ -122,7 +122,7 @@ export default function DeviceManager({
             <QRCodeSVG value={pairUrl} size={160} includeMargin bgColor="#ffffff" fgColor="#0b0f19" />
           </div>
           <div className="pairing__info">
-            <p className="pairing__hint">Scan this with each device's camera (or open the copied link). You can link several devices from this one code — tap Done when finished. Links stay paired permanently until revoked.</p>
+            <p className="pairing__hint">Scan this with each device's camera (or open the copied link). You can link several devices from this one QR code — tap Done when finished. They stay linked until you revoke them.</p>
             <div className="pairing__actions">
               <button className="btn btn--ghost" onClick={copyLink}>
                 {copied ? "Link copied ✓" : "Copy link"}

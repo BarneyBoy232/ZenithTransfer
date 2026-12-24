@@ -29,7 +29,7 @@ export default function LinkDevices({ devices, statuses, onIntroduce }) {
     <section className="linkdev">
       <h3 className="section-title">Link two devices directly</h3>
       <p className="section-sub">
-        Link two of your devices to each other — no QR. Both must be online now; afterwards they connect directly, without this device.
+        Link two of your devices to each other — no QR code. Both must be online now; afterwards they connect directly, without this device.
       </p>
 
       {devices.length < 2 ? (

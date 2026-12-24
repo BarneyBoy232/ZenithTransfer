@@ -127,6 +127,29 @@ export function useMesh({ onItem } = {}) {
   const revoke = useCallback((id) => meshRef.current?.revoke(id), []);
   const setRule = useCallback((rule) => meshRef.current?.setRule(rule), []);
   const introduce = useCallback((aId, bId) => meshRef.current?.introduce(aId, bId), []);
+  const startCode = useCallback((onCode) => meshRef.current?.startCode(onCode), []);
+
+  // Join by code. Drives the same pairing banner as the QR flow: "pairing" while
+  // it reaches out, "paired" on success (via onPaired), "failed" on timeout.
+  const joinByCode = useCallback((code, cb) => {
+    joiningRef.current = true;
+    setPairingStatus("pairing");
+    if (failTimerRef.current) clearTimeout(failTimerRef.current);
+    failTimerRef.current = setTimeout(() => {
+      if (joiningRef.current) {
+        joiningRef.current = false;
+        setPairingStatus("failed");
+      }
+    }, 16000);
+    meshRef.current?.joinByCode(code, (res) => {
+      if (!res || !res.ok) {
+        joiningRef.current = false;
+        if (failTimerRef.current) clearTimeout(failTimerRef.current);
+        setPairingStatus(null);
+      }
+      cb && cb(res);
+    });
+  }, []);
 
   const renameSelf = useCallback((name) => {
     const updated = persistSelfName(name);
@@ -169,5 +192,7 @@ export function useMesh({ onItem } = {}) {
     introduce,
     renameSelf,
     createPairingUrl,
+    startCode,
+    joinByCode,
   };
 }

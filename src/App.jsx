@@ -7,6 +7,7 @@ import Composer from "./components/Composer.jsx";
 import Feed from "./components/Feed.jsx";
 import Drawer from "./components/Drawer.jsx";
 import DeviceManager from "./components/DeviceManager.jsx";
+import CodeConnect from "./components/CodeConnect.jsx";
 import LinkDevices from "./components/LinkDevices.jsx";
 import ChainManager from "./components/ChainManager.jsx";
 import Diagnostics from "./components/Diagnostics.jsx";
@@ -46,6 +47,8 @@ export default function App() {
     introduce,
     renameSelf,
     createPairingUrl,
+    startCode,
+    joinByCode,
   } = useMesh({ onItem: handleItem });
 
   const connectedDevices = devices.filter((d) => statuses[d.id]);
@@ -83,14 +86,14 @@ export default function App() {
           </span>
         </div>
         <div className="topbar__right">
-          <button
-            className={`statuspill ${statusOn ? "statuspill--on" : ""}`}
-            onClick={() => setDrawerOpen(true)}
+          <span
+            className={`statuspill statuspill--static ${statusOn ? "statuspill--on" : ""}`}
+            title={statusOn ? "Online, ready to send" : "Open Devices to link or reconnect"}
           >
             <span className={`dot dot--${statusOn ? "connected" : brokerReady ? "waiting" : "error"}`} />
             {statusLabel}
-          </button>
-          <button className="iconbtn" onClick={() => setDrawerOpen(true)} aria-label="Settings">
+          </span>
+          <button className="iconbtn" onClick={() => setDrawerOpen(true)} aria-label="Devices and settings">
             <Icon name="settings" />
           </button>
         </div>
@@ -129,6 +132,7 @@ export default function App() {
           onStopPairing={stopPairing}
           createPairingUrl={createPairingUrl}
         />
+        <CodeConnect startCode={startCode} joinByCode={joinByCode} brokerReady={brokerReady} devices={devices} />
         <LinkDevices devices={devices} statuses={statuses} onIntroduce={introduce} />
         <ChainManager self={self} devices={devices} rules={rules} onSetRule={setRule} />
         <HistoryPanel
